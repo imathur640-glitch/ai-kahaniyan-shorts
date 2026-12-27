@@ -1,0 +1,156 @@
+name: Daily AI Stories YouTube Short (7 PM IST)
+
+on:
+  schedule:
+    # 13:30 UTC = 7:00 PM IST (India Standard Time) every single day
+    - cron: "30 13 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Generate video only (skip uploading)"
+        required: false
+        default: false
+        type: boolean
+      story_id:
+        description: "Optional story ID (e.g. ai-001)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-ai-short
+  cancel-in-progress: false
+
+jobs:
+  create-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install FFmpeg and Hindi Devanagari fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-lohit-deva
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Render Short (and upload directly if YouTube API secrets are set)
+        id: render
+        env:
+          TTS_VOICE: ${{ vars.TTS_VOICE || 'hi-IN-MadhurNeural' }}
+          TTS_RATE: ${{ vars.TTS_RATE || '+6%' }}
+          TTS_PITCH: ${{ vars.TTS_PITCH || '-2Hz' }}
+          SHOW_TITLE: ${{ vars.SHOW_TITLE || 'AI की कहानियाँ' }}
+          CHANNEL_HANDLE: ${{ vars.CHANNEL_HANDLE || '@AIKahaniyan' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          YOUTUBE_PRIVACY_STATUS: ${{ vars.YOUTUBE_PRIVACY_STATUS || 'public' }}
+          ZAPIER_WEBHOOK_URL: ${{ secrets.ZAPIER_WEBHOOK_URL }}
+          UPLOAD_METHOD: ${{ secrets.YOUTUBE_REFRESH_TOKEN != '' && 'youtube' || 'none' }}
+        run: |
+          ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run --no-record"
+          fi
+          if [ -n "${{ inputs.story_id }}" ]; then
+            ARGS="$ARGS --story-id ${{ inputs.story_id }}"
+          fi
+          python scripts/run_daily.py $ARGS
+
+      - name: Publish MP4 to GitHub Release & trigger Zapier Webhook (when using Zapier)
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_YOUTUBE: ${{ secrets.YOUTUBE_REFRESH_TOKEN != '' }}
+          HAS_ZAPIER: ${{ secrets.ZAPIER_WEBHOOK_URL != '' }}
+          ZAPIER_WEBHOOK_URL: ${{ secrets.ZAPIER_WEBHOOK_URL }}
+          YOUTUBE_PRIVACY_STATUS: ${{ vars.YOUTUBE_PRIVACY_STATUS || 'public' }}
+        run: |
+          set -e
+          if [ "$HAS_YOUTUBE" = "true" ] || [ "$HAS_ZAPIER" != "true" ]; then
+            echo "Skipping Zapier step (HAS_YOUTUBE=$HAS_YOUTUBE, HAS_ZAPIER=$HAS_ZAPIER)."
+            exit 0
+          fi
+          VIDEO_PATH="${{ steps.render.outputs.video_path }}"
+          VIDEO_FILE="${{ steps.render.outputs.video_filename }}"
+          EP="${{ steps.render.outputs.episode }}"
+          TAG="short-ep${EP}-$(date -u +%Y%m%d%H%M)"
+
+          # Upload MP4 as a public GitHub Release asset so Zapier gets a direct CDN URL
+          gh release create "$TAG" "$VIDEO_PATH" \
+            --title "AI की कहानियाँ EP ${EP}" \
+            --notes "Automated daily YouTube Short generated on $(date -u +'%Y-%m-%d %H:%M UTC')"
+
+          ASSET_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${VIDEO_FILE}"
+          echo "Public video URL for Zapier: $ASSET_URL"
+
+          python - "$ASSET_URL" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          import requests
+
+          public_url = sys.argv[1]
+          meta = json.loads(Path("output/metadata.json").read_text(encoding="utf-8"))
+          payload = {
+              "title": str(meta["title"])[:100],
+              "description": str(meta.get("description", "")),
+              "tags": ",".join(meta.get("tags", [])),
+              "video_url": public_url,
+              "filename": meta["video_file"],
+              "story_id": meta["id"],
+              "episode": meta["episode"],
+              "duration_sec": meta["duration_sec"],
+              "privacy_status": os.getenv("YOUTUBE_PRIVACY_STATUS", "public"),
+              "category_id": "24",
+              "made_for_kids": False,
+              "published_at": meta["generated_at"],
+          }
+          resp = requests.post(os.environ["ZAPIER_WEBHOOK_URL"], json=payload, timeout=30)
+          resp.raise_for_status()
+          print(f"Zapier webhook triggered: HTTP {resp.status_code}")
+
+          # Record history so this story is never repeated
+          sys.path.insert(0, "scripts")
+          from story_generator import record_story_history, load_json, STORIES_PATH
+          story = {"id": meta["id"], "title": meta["title"]}
+          record_story_history(
+              story,
+              {"method": "zapier_webhook", "status": "sent", "http_status": resp.status_code, "video_url": public_url},
+              float(meta["duration_sec"]),
+              int(meta["episode"]),
+          )
+          PY
+
+      - name: Upload video artifact for preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-ep${{ steps.render.outputs.episode || 'preview' }}
+          path: output/
+          retention-days: 14
+
+      - name: Commit updated story history (prevents repeat stories)
+        if: inputs.dry_run != true
+        run: |
+          if [ -n "$(git status --porcelain data/history.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/history.json
+            git commit -m "chore: record episode ${{ steps.render.outputs.episode }} history"
+            git push
+          fi
