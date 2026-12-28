@@ -1,6 +1,7 @@
 {
   "used_ids": [
-    "ai-001"
+    "ai-001",
+    "ai-002"
   ],
   "uploads": [
     {
@@ -13,6 +14,18 @@
         "status": "sent",
         "http_status": 200,
         "video_url": "https://github.com/imathur640-glitch/ai-kahaniyan-shorts/releases/download/short-ep1-202612271437/ep01_ai-001_20261227.mp4"
+      }
+    },
+    {
+      "episode": 2,
+      "id": "ai-002",
+      "title": "दादी की आवाज़ वाला AI रोबोट ❤️ #AIकीकहानियां #Shorts",
+      "duration_sec": 54.71,
+      "upload": {
+        "method": "zapier_webhook",
+        "status": "sent",
+        "http_status": 200,
+        "video_url": "https://github.com/imathur640-glitch/ai-kahaniyan-shorts/releases/download/short-ep2-202612280104/ep02_ai-002_20261228.mp4"
       }
     }
   ]
